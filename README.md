@@ -1,66 +1,37 @@
-## Foundry
+# AgentPay
 
-**Foundry is a blazing fast, portable and modular toolkit for Ethereum application development written in Rust.**
+A stablecoin payment rail for AI agents: a paywalled API (HTTP 402), an on-chain
+Checkout contract, and a spending-limited wallet that an agent controls but
+cannot abuse. Built with Solidity + Foundry, TypeScript (Node.js), and React,
+running on Base Sepolia with real testnet USDC.
 
-Foundry consists of:
+**Status:** work in progress.
 
-- **Forge**: Ethereum testing framework (like Truffle, Hardhat and DappTools).
-- **Cast**: Swiss army knife for interacting with EVM smart contracts, sending transactions and getting chain data.
-- **Anvil**: Local Ethereum node, akin to Ganache, Hardhat Network.
-- **Chisel**: Fast, utilitarian, and verbose solidity REPL.
+## Deployed contracts (Base Sepolia)
 
-## Documentation
+TBD after deployment.
 
-https://book.getfoundry.sh/
+## Setup
 
-## Usage
+TBD.
 
-### Build
+## Run the local market
 
-```shell
-$ forge build
-```
+TBD (a single command).
 
-### Test
+## Environment variables
 
-```shell
-$ forge test
-```
+See `.env.example`. Copy it to `.env` and fill in your own values. Never commit `.env`.
 
-### Format
+## Project structure
 
-```shell
-$ forge fmt
-```
+- `contracts/` Solidity contracts
+- `test/` Foundry tests
+- `script/` deploy scripts
+- `server/` merchant server (HTTP 402)
+- `agent/` the paying agent
+- `frontend/` React storefront
 
-### Gas Snapshots
+## Design and write-up
 
-```shell
-$ forge snapshot
-```
-
-### Anvil
-
-```shell
-$ anvil
-```
-
-### Deploy
-
-```shell
-$ forge script script/Counter.s.sol:CounterScript --rpc-url <your_rpc_url> --private-key <your_private_key>
-```
-
-### Cast
-
-```shell
-$ cast <subcommand>
-```
-
-### Help
-
-```shell
-$ forge --help
-$ anvil --help
-$ cast --help
-```
+See `design.md` and `WRITEUP.md`.
