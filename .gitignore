@@ -18,3 +18,9 @@ docs/
 .env
 .env.*
 !.env.example
+
+# Node
+node_modules/
+dist/
+build/
+*.log
