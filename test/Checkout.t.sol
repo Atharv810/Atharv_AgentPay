@@ -295,6 +295,28 @@ contract CheckoutTest is Test {
         _assertIntent(id, merchant, Checkout.Status.Paid, expiry, payer, amount, REF);
     }
 
+    function test_pay_revertsOnCancelledIntent() public {
+        uint256 amount = 100e6;
+        uint256 expiry = block.timestamp + 1 hours;
+        address payer = makeAddr("payer");
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        _fundAndApprove(payer, amount);
+        vm.expectRevert(Checkout.InvalidStatus.selector);
+        vm.prank(payer);
+        checkout.pay(id);
+
+        // nothing moved, payer keeps their USDC
+        _assertIntent(id, merchant, Checkout.Status.Cancelled, expiry, address(0), amount, REF);
+        assertEq(checkout.merchantBalance(merchant), 0);
+        assertEq(checkout.protocolFees(), 0);
+        assertEq(usdc.balanceOf(payer), amount);
+        assertEq(usdc.balanceOf(address(checkout)), 0);
+    }
+
     function test_pay_revertsOnNonexistentId() public {
         address payer = makeAddr("payer");
         uint256 unknownId = checkout.nextIntentId(); // read first: a call here would eat the prank
@@ -442,5 +464,157 @@ contract CheckoutTest is Test {
         assertEq(fuzzCheckout.protocolFees() + fuzzCheckout.merchantBalance(merchant), amount, "split sums to amount");
         assertLe(fee, amount, "fee never exceeds amount");
         assertEq(usdc.balanceOf(address(fuzzCheckout)), amount, "checkout holds the payment");
+    }
+
+    // ---------- cancel: happy path ----------
+
+    function test_cancel_happyPath() public {
+        uint256 amount = 50e6;
+        uint256 expiry = block.timestamp + 1 hours;
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        // only status changes: payer stays zero, amount/expiry/ref are untouched
+        _assertIntent(id, merchant, Checkout.Status.Cancelled, expiry, address(0), amount, REF);
+
+        // no USDC moves on cancel
+        assertEq(checkout.merchantBalance(merchant), 0);
+        assertEq(checkout.protocolFees(), 0);
+        assertEq(usdc.balanceOf(address(checkout)), 0);
+    }
+
+    function test_cancel_emitsIntentCancelled() public {
+        uint256 amount = 50e6;
+        uint256 expiry = block.timestamp + 1 hours;
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+
+        vm.expectEmit(true, true, false, true);
+        emit Checkout.IntentCancelled(id, merchant);
+
+        vm.prank(merchant);
+        checkout.cancel(id);
+    }
+
+    function test_cancel_ValidBeforeExpiry() public{
+        uint256 amount = 50e6;
+        uint256 expiry = vm.getBlockTimestamp() + 1 hours;
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+
+        vm.warp(expiry - 1);
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        _assertIntent(id, merchant, Checkout.Status.Cancelled, expiry, address(0), 50e6, REF);
+    }
+
+    // ---------- cancel: failures ----------
+
+    function test_cancel_revertsWhenCallerIsNotMerchant() public {
+        uint256 amount = 50e6;
+        uint256 expiry = block.timestamp + 1 hours;
+        address stranger = makeAddr("stranger");
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+
+        vm.expectRevert(Checkout.NotMerchant.selector);
+        vm.prank(stranger);
+        checkout.cancel(id);
+
+        _assertIntent(id, merchant, Checkout.Status.Created, expiry, address(0), amount, REF);
+    }
+
+    function test_cancel_revertsOnNonexistentId() public {
+        uint256 unknownId = checkout.nextIntentId(); // read first: a call here would eat the prank
+
+        vm.expectRevert(Checkout.IntentNotFound.selector);
+        vm.prank(merchant);
+        checkout.cancel(0);
+
+        vm.expectRevert(Checkout.IntentNotFound.selector);
+        vm.prank(merchant);
+        checkout.cancel(unknownId);
+    }
+
+    function test_cancel_revertsOnAlreadyCancelled() public {
+        uint256 amount = 50e6;
+        uint256 expiry = block.timestamp + 1 hours;
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        vm.expectRevert(Checkout.InvalidStatus.selector);
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        _assertIntent(id, merchant, Checkout.Status.Cancelled, expiry, address(0), amount, REF);
+    }
+
+    function test_cancel_revertsOnPaidIntent() public {
+        uint256 amount = 50e6;
+        uint256 expiry = block.timestamp + 1 hours;
+        address payer = makeAddr("payer");
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+        _fundAndApprove(payer, amount);
+        vm.prank(payer);
+        checkout.pay(id);
+
+        vm.expectRevert(Checkout.InvalidStatus.selector);
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        _assertIntent(id, merchant, Checkout.Status.Paid, expiry, payer, amount, REF);
+    }
+
+    function test_cancel_revertsAtExactExpiry() public {
+        uint256 amount = 50e6;
+        uint256 expiry = vm.getBlockTimestamp() + 1 hours;
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+
+        vm.warp(expiry);
+        vm.expectRevert(Checkout.IntentExpired.selector);
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        _assertIntent(id, merchant, Checkout.Status.Created, expiry, address(0), amount, REF);
+    }
+
+    function test_cancel_revertsAfterExpiry() public {
+        uint256 amount = 50e6;
+        uint256 expiry = vm.getBlockTimestamp() + 1 hours;
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+
+        vm.warp(expiry + 1);
+        vm.expectRevert(Checkout.IntentExpired.selector);
+        vm.prank(merchant);
+        checkout.cancel(id);
+
+        _assertIntent(id, merchant, Checkout.Status.Created, expiry, address(0), amount, REF);
+    }
+
+    /// @dev check order: caller identity is checked before status,
+    /// so a non-merchant on a paid intent gets NotMerchant, not InvalidStatus
+    function test_cancel_checkOrder_notMerchantBeforeInvalidStatus() public {
+        uint256 amount = 50e6;
+        uint256 expiry = block.timestamp + 1 hours;
+        address payer = makeAddr("payer");
+        address stranger = makeAddr("stranger");
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+        _fundAndApprove(payer, amount);
+        vm.prank(payer);
+        checkout.pay(id);
+
+        vm.expectRevert(Checkout.NotMerchant.selector);
+        vm.prank(stranger);
+        checkout.cancel(id);
     }
 }
