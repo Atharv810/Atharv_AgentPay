@@ -58,6 +58,10 @@ contract Checkout is ReentrancyGuard {
         uint256 indexed intentId, address indexed merchant, address indexed payer, uint256 amount, uint256 fee
     );
 
+    error NotMerchant();
+    error NotOwner();
+    event IntentCancelled(uint256 indexed intentId, address indexed merchant);
+
     constructor(address usdc, address owner, uint256 feeBps) {
         if (owner == address(0) || usdc == address(0)) {
             revert ZeroAddress();
@@ -109,5 +113,28 @@ contract Checkout is ReentrancyGuard {
         protocolFees += fee;
         emit IntentPaid(intentId, it.merchant, msg.sender, it.amount, fee);
         USDC.safeTransferFrom(msg.sender, address(this), it.amount);
+    }
+
+    function cancel(uint256 intentId) external{
+        Intent storage it = intents[intentId];
+        if(it.status == Status.None)
+        {
+            revert IntentNotFound();
+        }
+        if(msg.sender != it.merchant)
+        {
+            revert NotMerchant();
+        }
+        if(it.status != Status.Created)
+        {
+            revert InvalidStatus();
+        }
+        // Expiry is coarse (minutes to hours), so small timestamp drift is acceptable.
+        // forge-lint: disable-next-line(block-timestamp)
+        if (it.expiry <= block.timestamp) {
+            revert IntentExpired();
+        }
+        it.status= Status.Cancelled;
+        emit IntentCancelled(intentId, it.merchant);
     }
 }
