@@ -115,18 +115,15 @@ contract Checkout is ReentrancyGuard {
         USDC.safeTransferFrom(msg.sender, address(this), it.amount);
     }
 
-    function cancel(uint256 intentId) external{
+    function cancel(uint256 intentId) external {
         Intent storage it = intents[intentId];
-        if(it.status == Status.None)
-        {
+        if (it.status == Status.None) {
             revert IntentNotFound();
         }
-        if(msg.sender != it.merchant)
-        {
+        if (msg.sender != it.merchant) {
             revert NotMerchant();
         }
-        if(it.status != Status.Created)
-        {
+        if (it.status != Status.Created) {
             revert InvalidStatus();
         }
         // Expiry is coarse (minutes to hours), so small timestamp drift is acceptable.
@@ -134,7 +131,7 @@ contract Checkout is ReentrancyGuard {
         if (it.expiry <= block.timestamp) {
             revert IntentExpired();
         }
-        it.status= Status.Cancelled;
+        it.status = Status.Cancelled;
         emit IntentCancelled(intentId, it.merchant);
     }
 }

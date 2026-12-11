@@ -499,7 +499,7 @@ contract CheckoutTest is Test {
         checkout.cancel(id);
     }
 
-    function test_cancel_ValidBeforeExpiry() public{
+    function test_cancel_ValidBeforeExpiry() public {
         uint256 amount = 50e6;
         uint256 expiry = vm.getBlockTimestamp() + 1 hours;
 
