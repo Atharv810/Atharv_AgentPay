@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.13;
 
-contract Checkout {
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+contract Checkout is ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
     enum Status {
         None,
         Created,
@@ -30,7 +36,7 @@ contract Checkout {
     uint256 public constant MAX_AMOUNT = 1_000_000e6;
 
     address public immutable OWNER;
-    address public immutable USDC;
+    IERC20 public immutable USDC;
     uint256 public immutable FEE_BPS;
 
     //constructor
@@ -45,6 +51,13 @@ contract Checkout {
         uint256 indexed intentId, address indexed merchant, uint256 amount, uint256 expiry, bytes32 ref
     );
 
+    error IntentNotFound();
+    error InvalidStatus();
+    error IntentExpired();
+    event IntentPaid(
+        uint256 indexed intentId, address indexed merchant, address indexed payer, uint256 amount, uint256 fee
+    );
+
     constructor(address usdc, address owner, uint256 feeBps) {
         if (owner == address(0) || usdc == address(0)) {
             revert ZeroAddress();
@@ -53,7 +66,7 @@ contract Checkout {
             revert FeeTooHigh();
         }
         OWNER = owner;
-        USDC = usdc;
+        USDC = IERC20(usdc);
         FEE_BPS = feeBps;
     }
 
@@ -74,5 +87,27 @@ contract Checkout {
             merchant: msg.sender, status: Status.Created, expiry: expiry, payer: address(0), amount: amount, ref: ref
         });
         emit IntentCreated(intentId, msg.sender, amount, expiry, ref);
+    }
+
+    function pay(uint256 intentId) external nonReentrant {
+        Intent storage it = intents[intentId];
+        if (it.status == Status.None) {
+            revert IntentNotFound();
+        }
+        if (it.status != Status.Created) {
+            revert InvalidStatus();
+        }
+        // Expiry is coarse (minutes to hours), so small timestamp drift is acceptable.
+        // forge-lint: disable-next-line(block-timestamp)
+        if (it.expiry <= block.timestamp) {
+            revert IntentExpired();
+        }
+        uint256 fee = it.amount * FEE_BPS / 10_000;
+        it.status = Status.Paid;
+        it.payer = msg.sender;
+        merchantBalance[it.merchant] += it.amount - fee;
+        protocolFees += fee;
+        emit IntentPaid(intentId, it.merchant, msg.sender, it.amount, fee);
+        USDC.safeTransferFrom(msg.sender, address(this), it.amount);
     }
 }
