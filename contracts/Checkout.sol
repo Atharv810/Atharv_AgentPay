@@ -62,6 +62,10 @@ contract Checkout is ReentrancyGuard {
     error NotOwner();
     event IntentCancelled(uint256 indexed intentId, address indexed merchant);
 
+    error NothingToWithdraw();
+    event MerchantWithdrawn(address indexed merchant, uint256 amount);
+    event FeesWithdrawn(address indexed owner, uint256 amount);
+
     constructor(address usdc, address owner, uint256 feeBps) {
         if (owner == address(0) || usdc == address(0)) {
             revert ZeroAddress();
@@ -133,5 +137,38 @@ contract Checkout is ReentrancyGuard {
         }
         it.status = Status.Cancelled;
         emit IntentCancelled(intentId, it.merchant);
+    }
+
+    function withdraw() external nonReentrant {
+        if (merchantBalance[msg.sender] == 0) {
+            revert NothingToWithdraw();
+        }
+        uint256 amount = merchantBalance[msg.sender];
+        merchantBalance[msg.sender] = 0;
+        emit MerchantWithdrawn(msg.sender, amount);
+        USDC.safeTransfer(msg.sender, amount);
+    }
+
+    function withdrawFees() external nonReentrant {
+        if (msg.sender != OWNER) {
+            revert NotOwner();
+        }
+        if (protocolFees == 0) {
+            revert NothingToWithdraw();
+        }
+        uint256 amount = protocolFees;
+        protocolFees = 0;
+        emit FeesWithdrawn(OWNER, amount);
+        USDC.safeTransfer(OWNER, amount);
+    }
+
+    function getIntent(uint256 intentId) external view returns (Intent memory) {
+        return intents[intentId];
+    }
+
+    function isPayable(uint256 intentId) external view returns (bool) {
+        Intent storage it = intents[intentId];
+        // forge-lint: disable-next-line(block-timestamp)
+        return it.status == Status.Created && block.timestamp < it.expiry;
     }
 }
