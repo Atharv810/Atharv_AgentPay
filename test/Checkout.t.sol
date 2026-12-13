@@ -14,11 +14,12 @@ contract CheckoutTest is Test {
     address public merchant = makeAddr("merchant");
 
     bytes32 constant REF = bytes32("order-1");
+    uint256 constant TEST_FEE_BPS = 30;
 
     function setUp() public {
         vm.warp(1_700_000_000); // realistic time, so "now - 1" is safe
         usdc = new MockUSDC();
-        checkout = new Checkout(address(usdc), owner, 30);
+        checkout = new Checkout(address(usdc), owner, TEST_FEE_BPS);
     }
 
     function _assertIntent(
@@ -616,5 +617,347 @@ contract CheckoutTest is Test {
         vm.expectRevert(Checkout.NotMerchant.selector);
         vm.prank(stranger);
         checkout.cancel(id);
+    }
+    // ---------- shared helpers (put with your other helpers) ----------
+
+    function _fee(uint256 amount) internal pure returns (uint256) {
+        return amount * TEST_FEE_BPS / 10_000;
+    }
+
+    /// @dev creates an intent, funds `payer_`, and pays it. Returns the intent id.
+    function _openAndPay(address merchant_, address payer_, uint256 amount, uint256 expiry_)
+        internal
+        returns (uint256 id)
+    {
+        id = _openIntent(merchant_, amount, expiry_);
+        _fundAndApprove(payer_, amount);
+        vm.prank(payer_);
+        checkout.pay(id);
+    }
+
+    function _assertEmpty(uint256 id) internal view {
+        Checkout.Intent memory it = checkout.getIntent(id);
+        assertEq(it.merchant, address(0));
+        assertEq(uint256(it.status), uint256(Checkout.Status.None));
+        assertEq(it.expiry, 0);
+        assertEq(it.payer, address(0));
+        assertEq(it.amount, 0);
+        assertEq(it.ref, bytes32(0));
+    }
+
+    // ---------- withdraw ----------
+
+    function test_withdraw_happyPath() public {
+        uint256 amount = 100e6;
+        uint256 fee = _fee(amount);
+        address payer = makeAddr("payer");
+
+        _openAndPay(merchant, payer, amount, block.timestamp + 1 hours);
+
+        uint256 merchantBefore = usdc.balanceOf(merchant);
+
+        vm.prank(merchant);
+        checkout.withdraw();
+
+        assertEq(usdc.balanceOf(merchant), merchantBefore + amount - fee, "merchant received amount - fee");
+        assertEq(checkout.merchantBalance(merchant), 0, "balance zeroed");
+        // the fee stays behind, and it is all that is left in Checkout
+        assertEq(checkout.protocolFees(), fee, "fees untouched");
+        assertEq(usdc.balanceOf(address(checkout)), fee, "only the fee remains");
+    }
+
+    function test_withdraw_emitsMerchantWithdrawn() public {
+        uint256 amount = 100e6;
+        uint256 credit = amount - _fee(amount);
+        address payer = makeAddr("payer");
+
+        _openAndPay(merchant, payer, amount, block.timestamp + 1 hours);
+
+        vm.expectEmit(true, false, false, true);
+        emit Checkout.MerchantWithdrawn(merchant, credit);
+
+        vm.prank(merchant);
+        checkout.withdraw();
+    }
+
+    function test_withdraw_revertsWhenNothingToWithdraw() public {
+        address stranger = makeAddr("stranger");
+        address payer = makeAddr("payer");
+
+        // merchant with no balance
+        vm.expectRevert(Checkout.NothingToWithdraw.selector);
+        vm.prank(merchant);
+        checkout.withdraw();
+
+        // a stranger cannot take a merchant's balance: their own balance is zero
+        _openAndPay(merchant, payer, 10e6, block.timestamp + 1 hours);
+        uint256 merchantCredit = checkout.merchantBalance(merchant);
+
+        vm.expectRevert(Checkout.NothingToWithdraw.selector);
+        vm.prank(stranger);
+        checkout.withdraw();
+
+        assertEq(checkout.merchantBalance(merchant), merchantCredit, "merchant balance untouched");
+    }
+
+    function test_withdraw_doesNotAffectOtherMerchants() public {
+        address merchant2 = makeAddr("merchant2");
+        address payer = makeAddr("payer");
+        uint256 expiry = block.timestamp + 1 hours;
+
+        _openAndPay(merchant, payer, 100e6, expiry);
+        _openAndPay(merchant2, payer, 40e6, expiry);
+
+        uint256 credit1 = 100e6 - _fee(100e6);
+        uint256 credit2 = 40e6 - _fee(40e6);
+
+        vm.prank(merchant);
+        checkout.withdraw();
+
+        // merchant2's balance is untouched, and they can still withdraw it in full
+        assertEq(checkout.merchantBalance(merchant2), credit2, "merchant2 untouched");
+
+        vm.prank(merchant2);
+        checkout.withdraw();
+
+        assertEq(usdc.balanceOf(merchant), credit1);
+        assertEq(usdc.balanceOf(merchant2), credit2);
+    }
+
+    function test_withdraw_accumulatesAcrossPayments() public {
+        address payer = makeAddr("payer");
+        uint256 expiry = block.timestamp + 1 hours;
+
+        _openAndPay(merchant, payer, 100e6, expiry);
+        _openAndPay(merchant, payer, 50e6, expiry);
+
+        uint256 credit = (100e6 - _fee(100e6)) + (50e6 - _fee(50e6));
+
+        vm.prank(merchant);
+        checkout.withdraw();
+
+        assertEq(usdc.balanceOf(merchant), credit, "withdraws the sum of both credits");
+        assertEq(checkout.merchantBalance(merchant), 0, "balance zeroed");
+    }
+
+    function test_withdraw_revertsOnSecondWithdrawal() public {
+        address payer = makeAddr("payer");
+        _openAndPay(merchant, payer, 10e6, block.timestamp + 1 hours);
+
+        vm.prank(merchant);
+        checkout.withdraw();
+
+        vm.expectRevert(Checkout.NothingToWithdraw.selector);
+        vm.prank(merchant);
+        checkout.withdraw();
+    }
+
+    // ---------- withdrawFees ----------
+
+    function test_withdrawFees_happyPath() public {
+        uint256 amount = 100e6;
+        uint256 fee = _fee(amount);
+        address payer = makeAddr("payer");
+
+        _openAndPay(merchant, payer, amount, block.timestamp + 1 hours);
+        assertEq(checkout.protocolFees(), fee, "fee accrued by pay");
+
+        uint256 ownerBefore = usdc.balanceOf(owner);
+
+        vm.prank(owner);
+        checkout.withdrawFees();
+
+        assertEq(usdc.balanceOf(owner), ownerBefore + fee, "owner received the fee");
+        assertEq(checkout.protocolFees(), 0, "counter zeroed");
+        assertEq(usdc.balanceOf(address(checkout)), amount - fee, "merchant's share still held");
+    }
+
+    function test_withdrawFees_emitsFeesWithdrawn() public {
+        uint256 amount = 100e6;
+        address payer = makeAddr("payer");
+
+        _openAndPay(merchant, payer, amount, block.timestamp + 1 hours);
+
+        vm.expectEmit(true, false, false, true);
+        emit Checkout.FeesWithdrawn(owner, _fee(amount));
+
+        vm.prank(owner);
+        checkout.withdrawFees();
+    }
+
+    function test_withdrawFees_revertsForNonOwner() public {
+        address stranger = makeAddr("stranger");
+        address payer = makeAddr("payer");
+        uint256 amount = 100e6;
+
+        _openAndPay(merchant, payer, amount, block.timestamp + 1 hours);
+
+        vm.expectRevert(Checkout.NotOwner.selector);
+        vm.prank(stranger);
+        checkout.withdrawFees();
+
+        // the realistic mistake: a merchant tries to take the fees
+        vm.expectRevert(Checkout.NotOwner.selector);
+        vm.prank(merchant);
+        checkout.withdrawFees();
+
+        assertEq(checkout.protocolFees(), _fee(amount), "fees unchanged");
+    }
+
+    function test_withdrawFees_revertsWhenNothingToWithdraw() public {
+        vm.expectRevert(Checkout.NothingToWithdraw.selector);
+        vm.prank(owner);
+        checkout.withdrawFees();
+    }
+
+    /// @dev check order: the owner check comes before the zero-fees check
+    function test_withdrawFees_checkOrder_notOwnerBeforeNothingToWithdraw() public {
+        address stranger = makeAddr("stranger");
+
+        vm.expectRevert(Checkout.NotOwner.selector);
+        vm.prank(stranger);
+        checkout.withdrawFees();
+    }
+
+    function test_withdrawFees_accumulatesAcrossPayments() public {
+        address payer = makeAddr("payer");
+        uint256 expiry = block.timestamp + 1 hours;
+        address merchant2 = makeAddr("merchant2");
+
+        _openAndPay(merchant, payer, 100e6, expiry);
+        _openAndPay(merchant2, payer, 50e6, expiry);
+
+        uint256 feeTotal = _fee(100e6) + _fee(50e6);
+
+        vm.prank(owner);
+        checkout.withdrawFees();
+
+        assertEq(usdc.balanceOf(owner), feeTotal, "owner receives fees from every payment");
+        assertEq(checkout.protocolFees(), 0, "counter zeroed");
+    }
+
+    function test_withdrawFees_revertsOnSecondCall() public {
+        address payer = makeAddr("payer");
+        _openAndPay(merchant, payer, 10e6, block.timestamp + 1 hours);
+
+        vm.prank(owner);
+        checkout.withdrawFees();
+
+        vm.expectRevert(Checkout.NothingToWithdraw.selector);
+        vm.prank(owner);
+        checkout.withdrawFees();
+    }
+
+    // ---------- withdraw + withdrawFees: the two balances are independent ----------
+
+    function test_feesThenMerchant_bothGetPaid() public {
+        uint256 amount = 100e6;
+        uint256 fee = _fee(amount);
+        address payer = makeAddr("payer");
+
+        _openAndPay(merchant, payer, amount, block.timestamp + 1 hours);
+
+        vm.prank(owner);
+        checkout.withdrawFees();
+
+        assertEq(checkout.merchantBalance(merchant), amount - fee, "merchant share untouched by fee withdrawal");
+
+        vm.prank(merchant);
+        checkout.withdraw();
+
+        assertEq(usdc.balanceOf(merchant), amount - fee);
+        assertEq(usdc.balanceOf(address(checkout)), 0, "nothing left behind");
+    }
+
+    function testFuzz_withdrawAll_leavesCheckoutEmpty(uint256 amount) public {
+        // lower bound 1e6 keeps the fee above zero (withdrawFees reverts at zero fees)
+        amount = bound(amount, 1e6, checkout.MAX_AMOUNT());
+        uint256 fee = _fee(amount);
+        address payer = makeAddr("payer");
+
+        _openAndPay(merchant, payer, amount, block.timestamp + 1 hours);
+
+        vm.prank(merchant);
+        checkout.withdraw();
+        vm.prank(owner);
+        checkout.withdrawFees();
+
+        assertEq(usdc.balanceOf(merchant), amount - fee, "merchant received");
+        assertEq(usdc.balanceOf(owner), fee, "owner received");
+        assertEq(usdc.balanceOf(address(checkout)), 0, "Checkout is empty");
+    }
+
+    // ---------- view helpers ----------
+
+    function test_getIntent_returnsStoredStruct() public {
+        uint256 amount = 1e6;
+        uint256 expiry = block.timestamp + 1 hours;
+
+        uint256 id = _openIntent(merchant, amount, expiry);
+
+        Checkout.Intent memory it = checkout.getIntent(id);
+        assertEq(it.merchant, merchant);
+        assertEq(uint256(it.status), uint256(Checkout.Status.Created));
+        assertEq(it.expiry, expiry);
+        assertEq(it.payer, address(0));
+        assertEq(it.amount, amount);
+        assertEq(it.ref, REF);
+    }
+
+    function test_getIntent_reflectsStateChanges() public {
+        address payer = makeAddr("payer");
+        uint256 expiry = block.timestamp + 1 hours;
+
+        uint256 paidId = _openAndPay(merchant, payer, 1e6, expiry);
+        Checkout.Intent memory paid = checkout.getIntent(paidId);
+        assertEq(uint256(paid.status), uint256(Checkout.Status.Paid));
+        assertEq(paid.payer, payer);
+
+        uint256 cancelledId = _openIntent(merchant, 2e6, expiry);
+        vm.prank(merchant);
+        checkout.cancel(cancelledId);
+
+        Checkout.Intent memory cancelled = checkout.getIntent(cancelledId);
+        assertEq(uint256(cancelled.status), uint256(Checkout.Status.Cancelled));
+        assertEq(cancelled.payer, address(0), "cancel never sets payer");
+    }
+
+    function test_unknownIds_returnEmptyIntentAndAreNotPayable() public {
+        uint256 unknownId = checkout.nextIntentId();
+
+        _assertEmpty(0);
+        _assertEmpty(unknownId);
+        assertFalse(checkout.isPayable(0));
+        assertFalse(checkout.isPayable(unknownId));
+    }
+
+    function test_isPayable_expiryBoundary() public {
+        uint256 expiry = vm.getBlockTimestamp() + 1 hours;
+        uint256 id = _openIntent(merchant, 1e6, expiry);
+
+        assertTrue(checkout.isPayable(id), "payable right after creation");
+
+        vm.warp(expiry - 1);
+        assertTrue(checkout.isPayable(id), "payable one second before expiry");
+
+        vm.warp(expiry);
+        assertFalse(checkout.isPayable(id), "not payable at expiry");
+
+        vm.warp(expiry + 1);
+        assertFalse(checkout.isPayable(id), "not payable after expiry");
+    }
+
+    function test_isPayable_falseOncePaidOrCancelled() public {
+        address payer = makeAddr("payer");
+        uint256 expiry = block.timestamp + 1 hours;
+
+        uint256 paidId = _openAndPay(merchant, payer, 1e6, expiry);
+
+        uint256 cancelledId = _openIntent(merchant, 1e6, expiry);
+        vm.prank(merchant);
+        checkout.cancel(cancelledId);
+
+        assertFalse(checkout.isPayable(paidId), "paid");
+        assertFalse(checkout.isPayable(cancelledId), "cancelled");
     }
 }
