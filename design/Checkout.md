@@ -106,8 +106,7 @@ Checks:
 - Caller: owner only. Checks: protocolFees > 0.
 - Effects: zero protocolFees, emit FeesWithdrawn. Then usdc.safeTransfer(owner).
 
-**View helpers:** getIntent(id), isPayable(id), isExpired(id), merchantBalance(addr), protocolFees.
-
+**View helpers:** getIntent(id), isPayable(id).
 
 ## 4. Decisions, each with a reason
 
@@ -274,7 +273,7 @@ invariant: sum of all merchant balances plus protocolFees <= usdc.balanceOf(addr
 amount == MAX_AMOUNT succeeds and MAX_AMOUNT + 1 reverts.
 cancel on a nonexistent ID, and cancel at exactly expiry.
 Check-order tests (for example, cancel by a non-merchant on a nonexistent ID gives IntentNotFound).
-The view helpers (isPayable, isExpired) at the expiry boundary.
+The view helpers (getIntent, isPayable) at the expiry boundary.
 The reentrancy test needs a malicious token. Deploy a separate Checkout with that token as usdc, since USDC is immutable.
 The invariant test needs a handler with ghost variables to track the sum of balances, and a donation scenario.
 
