@@ -1,0 +1,417 @@
+import express, { Request, Response } from "express";
+import dotenv from "dotenv";
+import path from "path";
+import cors from "cors";
+import {
+    createPublicClient,
+    createWalletClient,
+    http,
+    parseAbi,
+    keccak256,
+    toHex,
+    decodeEventLog,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { foundry, baseSepolia } from "viem/chains";
+// Import refactored purchaseItem so the React UI can trigger the agent via POST /api/agent/buy
+import { purchaseItem } from "../agent/index";
+
+// Load root .env
+dotenv.config({ path: path.resolve(__dirname, "../.env") });
+
+const app = express();
+app.use(cors()); // Allows React frontend to talk to this server
+app.use(express.json());
+
+const RPC_URL = process.env.RPC_URL || "http://127.0.0.1:8545";
+const CHECKOUT_ADDRESS = process.env.CHECKOUT_ADDRESS as `0x${string}`;
+const MERCHANT_1_KEY = process.env.MERCHANT_PRIVATE_KEY as `0x${string}`;
+const MERCHANT_2_KEY = process.env.MERCHANT_2_PRIVATE_KEY as `0x${string}`;
+const OWNER_KEY = process.env.DEPLOYER_PRIVATE_KEY as `0x${string}`;
+const AGENT_KEY = process.env.AGENT_PRIVATE_KEY as `0x${string}`;
+const SPENDING_ACCOUNT_ADDRESS = process.env.SPENDING_ACCOUNT_ADDRESS as `0x${string}`;
+
+const ownerAccount = privateKeyToAccount(OWNER_KEY);
+const agentAddress = privateKeyToAccount(AGENT_KEY).address;
+
+// Select chain automatically based on RPC
+const chain = RPC_URL.includes("127.0.0.1") || RPC_URL.includes("localhost") ? foundry : baseSepolia;
+
+const ownerWallet = createWalletClient({
+    account: ownerAccount,
+    chain,
+    transport: http(RPC_URL),
+});
+
+const spendingAccountAbi = parseAbi([
+    "function revokeAgent() external",
+    "function setAgent(address newAgent) external",
+    "function pause() external",
+    "function unpause() external",
+    "function setAllowedMerchant(address merchant, bool allowed) external",
+    "function setPerTxCap(uint256 newCap) external",
+    "function setDailyLimit(uint256 newLimit) external",
+    "error NotOwner()",
+    "error ZeroAddress()",
+    "event PaymentExecuted(uint256 indexed intentId, address indexed merchant, address indexed agent, uint256 amount)",
+]);
+
+const publicClient = createPublicClient({
+    chain,
+    transport: http(RPC_URL),
+});
+
+const merchant1Account = privateKeyToAccount(MERCHANT_1_KEY);
+const merchant2Account = privateKeyToAccount(MERCHANT_2_KEY);
+
+const merchant1Wallet = createWalletClient({
+    account: merchant1Account,
+    chain,
+    transport: http(RPC_URL),
+});
+
+const merchant2Wallet = createWalletClient({
+    account: merchant2Account,
+    chain,
+    transport: http(RPC_URL),
+});
+
+// Exact ABI matching your Checkout.sol
+const checkoutAbi = parseAbi([
+    "function createIntent(uint256 amount, uint256 expiry, bytes32 ref) external returns (uint256 intentId)",
+    "function getIntent(uint256 intentId) external view returns ((address merchant, uint8 status, uint256 expiry, address payer, uint256 amount, bytes32 ref))",
+    "event IntentCreated(uint256 indexed intentId, address indexed merchant, uint256 amount, uint256 expiry, bytes32 ref)",
+]);
+
+// Track redeemed intents in memory so an intent cannot be used twice
+const redeemedIntents = new Set<string>();
+let lastRedeemedIntentId: string | null = null;
+
+// Catalog with 3 items across 2 merchants (6-decimal USDC)
+interface CatalogItem {
+    id: string;
+    name: string;
+    price: bigint; // in 6-decimal USDC
+    merchantWallet: typeof merchant1Wallet;
+    content: object;
+}
+
+const CATALOG: Record<string, CatalogItem> = {
+    snippet: {
+        id: "snippet",
+        name: "Market Data Snippet",
+        price: 2_000_000n, // 2.00 USDC (Passes policy)
+        merchantWallet: merchant1Wallet,
+        content: { symbol: "ETH/USDC", price: 3420.5, timestamp: Date.now() },
+    },
+    report: {
+        id: "report",
+        name: "Deep Alpha Research Report",
+        price: 15_000_000n, // 15.00 USDC (Exceeds 10 USDC perTxCap -> Demo failure!)
+        merchantWallet: merchant1Wallet,
+        content: { title: "Q4 L2 Liquidity Analysis", summary: "Base TVL up 42%..." },
+    },
+    premium: {
+        id: "premium",
+        name: "Unverified Oracle Feed",
+        price: 1_000_000n, // 1.00 USDC (Merchant 2 not allowlisted -> Demo failure!)
+        merchantWallet: merchant2Wallet,
+        content: { feed: "0x99a...f12", confidence: 0.99 },
+    },
+};
+
+// Public catalog route for the storefront/agent
+// basically if GET/api/catalog - this request is made by the client, catalog of items is JSON response
+// Object.values(CATALOG) turns the catalog object into an array of its item entries
+// .map((item) => ({ ... })) makes a new array by transforming each catalog entry
+// underscore in _req shows that request argument is not used here
+app.get("/api/catalog", (_req: Request, res: Response) => {
+    const items = Object.values(CATALOG).map((item) => ({
+        id: item.id,
+        name: item.name,
+        price: item.price.toString(), // converted to string because json does not support JS bigint
+        merchant: item.merchantWallet.account.address,
+    }));
+    res.json({ items }); // sends the object items as a json
+});
+
+// Paywalled endpoint handler
+app.get("/api/buy/:itemId", async (req: Request, res: Response) => {
+    const itemId = String(req.params.itemId);
+    const item = CATALOG[itemId];
+
+    if (!item) {
+        return res.status(404).json({ error: "Item not found" });
+    }
+
+    const intentIdHeader = req.headers["x-intent-id"] as string | undefined;
+
+    // 1. No payment proof provided -> Create on-chain intent & return HTTP 402
+    if (!intentIdHeader) {
+        try {
+            // Check if ?expired=true was passed in the URL
+            const isExpiredDemo = req.query.expired === "true";
+            const lifetimeSeconds = isExpiredDemo ? 2 : 300; // 2s for demo, 5 mins normal
+            const expiry = BigInt(Math.floor(Date.now() / 1000) + lifetimeSeconds);
+
+            const ref = keccak256(toHex(`${item.id}-${Date.now()}`));
+
+            const txHash = await item.merchantWallet.writeContract({
+                address: CHECKOUT_ADDRESS,
+                abi: checkoutAbi,
+                functionName: "createIntent",
+                args: [item.price, expiry, ref],
+            });
+
+            const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+
+            // Extract intentId from IntentCreated event log
+            let intentId: string | null = null;
+            for (const log of receipt.logs) {
+                try {
+                    const decoded = decodeEventLog({
+                        abi: checkoutAbi,
+                        data: log.data,
+                        topics: log.topics,
+                    });
+                    if (decoded.eventName === "IntentCreated") {
+                        intentId = decoded.args.intentId.toString();
+                        break;
+                    }
+                } catch {
+                    // Ignore unrelated logs
+                }
+            }
+
+            if (!intentId) {
+                return res.status(500).json({ error: "Intent created but IntentCreated event not found in receipt" });
+            }
+
+            console.log(`[402] Created Intent #${intentId} for '${item.name}' (tx: ${txHash})`);
+
+            return res.status(402).json({
+                message: "Payment Required",
+                intentId,
+                amount: item.price.toString(),
+                expiry: expiry.toString(),
+                merchant: item.merchantWallet.account.address,
+                checkoutAddress: CHECKOUT_ADDRESS,
+                createTxHash: txHash,
+            });
+        } catch (err: any) {
+            console.error("Failed to create intent:", err);
+            return res.status(500).json({ error: "Failed to create on-chain intent", details: err.message });
+        }
+    }
+
+    // 2. Payment proof provided -> Verify on-chain & check redemption status
+    // Reserve the intent ID synchronously before async reads to prevent double-redemption races.
+    if (redeemedIntents.has(intentIdHeader)) {
+        return res.status(403).json({ error: `Intent #${intentIdHeader} has already been redeemed.` });
+    }
+    redeemedIntents.add(intentIdHeader);
+
+    try {
+        let intentId: bigint;
+        try {
+            intentId = BigInt(intentIdHeader);
+        } catch {
+            redeemedIntents.delete(intentIdHeader);
+            return res.status(400).json({ error: "Invalid x-intent-id header" });
+        }
+
+        const intent = await publicClient.readContract({
+            address: CHECKOUT_ADDRESS,
+            abi: checkoutAbi,
+            functionName: "getIntent",
+            args: [intentId],
+        });
+
+        const latestBlock = await publicClient.getBlock();
+
+        // Status enum: 0 = None, 1 = Created, 2 = Paid, 3 = Cancelled
+        if (intent.status !== 2) {
+            redeemedIntents.delete(intentIdHeader);
+            return res.status(402).json({ error: `Intent #${intentIdHeader} is not paid (status: ${intent.status}).` });
+        }
+
+        if (latestBlock.timestamp >= intent.expiry) {
+            redeemedIntents.delete(intentIdHeader);
+            return res.status(402).json({ error: `Intent #${intentIdHeader} has expired.` });
+        }
+
+        if (intent.merchant.toLowerCase() !== item.merchantWallet.account.address.toLowerCase()) {
+            redeemedIntents.delete(intentIdHeader);
+            return res.status(403).json({ error: "Intent merchant does not match item merchant." });
+        }
+
+        // Deliver content (intent was reserved above)
+        lastRedeemedIntentId = intentIdHeader; // for the double-redeem demo
+        console.log(`[200] Verified Intent #${intentIdHeader}. Serving '${item.name}'.`);
+
+        return res.status(200).json({
+            status: "paid_and_verified",
+            intentId: intentIdHeader,
+            item: item.name,
+            data: item.content,
+        });
+    } catch (err: any) {
+        redeemedIntents.delete(intentIdHeader);
+        console.error("Verification error:", err);
+        return res.status(500).json({ error: "On-chain verification failed", details: err.message });
+    }
+});
+
+// UI-triggered Agent Purchase endpoint (returns structured steps + tx hashes for Live Activity Feed)
+app.post("/api/agent/buy", async (req: Request, res: Response) => {
+    const { itemId, forceExpired } = req.body;
+    const result = await purchaseItem(itemId || "snippet", Boolean(forceExpired));
+    res.json(result);
+});
+
+// Live (SSE) version: streams each step as it happens for the Live Activity Feed.
+app.get("/api/agent/buy/stream", async (req: Request, res: Response) => {
+    const itemId = String(req.query.itemId || "snippet");
+    const forceExpired = String(req.query.forceExpired) === "true";
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+
+    const send = (event: string, payload: unknown) => {
+        res.write(`event: ${event}\n`);
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+        const result = await purchaseItem(itemId, forceExpired, (step) => {
+            send("step", step);
+        });
+        send("done", result);
+    } catch (err: any) {
+        send("error", { error: err?.message || String(err) });
+    } finally {
+        res.end();
+    }
+});
+
+// Scenario 5b: Attempt to redeem the same paid intent twice
+app.get("/api/demo/double-redeem", async (_req: Request, res: Response) => {
+    if (!lastRedeemedIntentId) {
+        return res.status(400).json({ error: "No paid intent yet. Run a successful purchase first!" });
+    }
+    // Forward the request to /api/buy/snippet with the already-used x-intent-id
+    const response = await fetch(`http://localhost:${PORT}/api/buy/snippet`, {
+        headers: { "x-intent-id": lastRedeemedIntentId },
+    });
+    const data = await response.json();
+    return res.status(response.status).json({
+        attemptedIntentId: lastRedeemedIntentId,
+        serverStatus: response.status,
+        ...data,
+    });
+});
+// Helper to execute an Owner transaction and wait for receipt
+async function runOwnerTx(functionName: any, args: readonly unknown[] = []) {
+    const hash = await ownerWallet.writeContract({
+        address: SPENDING_ACCOUNT_ADDRESS,
+        abi: spendingAccountAbi,
+        functionName,
+        args: args as any,
+    });
+    await publicClient.waitForTransactionReceipt({ hash });
+    return hash;
+}
+// Owner Panel Controls
+app.post("/api/owner/revoke", async (_req: Request, res: Response) => {
+    try {
+        const hash = await runOwnerTx("revokeAgent");
+        res.json({ action: "revoked", txHash: hash });
+    } catch (err: any) {
+        res.status(500).json({ error: err.shortMessage || err.message });
+    }
+});
+app.post("/api/owner/restore-agent", async (_req: Request, res: Response) => {
+    try {
+        const hash = await runOwnerTx("setAgent", [agentAddress]);
+        res.json({ action: "agent_restored", agent: agentAddress, txHash: hash });
+    } catch (err: any) {
+        res.status(500).json({ error: err.shortMessage || err.message });
+    }
+});
+app.post("/api/owner/pause", async (_req: Request, res: Response) => {
+    try {
+        const hash = await runOwnerTx("pause");
+        res.json({ action: "paused", txHash: hash });
+    } catch (err: any) {
+        res.status(500).json({ error: err.shortMessage || err.message });
+    }
+});
+app.post("/api/owner/unpause", async (_req: Request, res: Response) => {
+    try {
+        const hash = await runOwnerTx("unpause");
+        res.json({ action: "unpaused", txHash: hash });
+    } catch (err: any) {
+        res.status(500).json({ error: err.shortMessage || err.message });
+    }
+});
+app.post("/api/owner/allowlist", async (req: Request, res: Response) => {
+    try {
+        const { merchant, allowed } = req.body;
+        const hash = await runOwnerTx("setAllowedMerchant", [merchant, Boolean(allowed)]);
+        res.json({ action: "allowlist_updated", merchant, allowed, txHash: hash });
+    } catch (err: any) {
+        res.status(500).json({ error: err.shortMessage || err.message });
+    }
+});
+// Reset to clean starting policy + clear redeemed cache.
+// Note: this resets on-chain policy + server memory, but not spent-window/USDC balances/intent history.
+// For a fully clean local state, restart Anvil and redeploy.
+app.post("/api/demo/reset", async (_req: Request, res: Response) => {
+    try {
+        await runOwnerTx("unpause");
+        await runOwnerTx("setAgent", [agentAddress]);
+        await runOwnerTx("setPerTxCap", [10_000_000n]); // 10 USDC
+        await runOwnerTx("setDailyLimit", [25_000_000n]); // 25 USDC
+        await runOwnerTx("setAllowedMerchant", [merchant1Account.address, true]);
+        await runOwnerTx("setAllowedMerchant", [merchant2Account.address, false]);
+        redeemedIntents.clear();
+        lastRedeemedIntentId = null;
+        res.json({
+            status: "reset_complete",
+            note: "Policy and server redemption cache reset. For a fully clean local demo (balances/spent window), restart Anvil and redeploy.",
+        });
+    } catch (err: any) {
+        res.status(500).json({ error: "Reset failed", details: err.message });
+    }
+});
+// Payment history built directly from on-chain PaymentExecuted events
+app.get("/api/history", async (_req: Request, res: Response) => {
+    try {
+        const logs = await publicClient.getLogs({
+            address: SPENDING_ACCOUNT_ADDRESS,
+            event: parseAbi([
+                "event PaymentExecuted(uint256 indexed intentId, address indexed merchant, address indexed agent, uint256 amount)",
+            ])[0],
+            fromBlock: 0n,
+            toBlock: "latest",
+        });
+        const history = logs.map((log) => ({
+            intentId: log.args.intentId?.toString(),
+            merchant: log.args.merchant,
+            agent: log.args.agent,
+            amount: log.args.amount?.toString(),
+            txHash: log.transactionHash,
+        }));
+        res.json({ history });
+    } catch (err: any) {
+        res.status(500).json({ error: "Failed to fetch event logs", details: err.message });
+    }
+});
+const PORT = 3001;
+app.listen(PORT, () => {
+    console.log(`Merchant Server running on http://localhost:${PORT}`);
+    console.log(`Merchant 1 (Allowlisted): ${merchant1Account.address}`);
+    console.log(`Merchant 2 (Blocked):     ${merchant2Account.address}`);
+});
