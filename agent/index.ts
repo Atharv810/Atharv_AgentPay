@@ -67,6 +67,27 @@ export interface PurchaseResult {
     error?: string;
 }
 
+function formatErr(err: any): string {
+    // viem often nests the decoded custom error in cause.data
+    const data = err?.cause?.data ?? err?.data;
+    if (data?.errorName) {
+        const args = Array.isArray(data.args) ? data.args.map((a: unknown) => String(a)).join(", ") : "";
+        return args ? `${data.errorName}(${args})` : data.errorName;
+    }
+
+    const parts = [
+        err?.shortMessage,
+        err?.cause?.shortMessage,
+        err?.details,
+        err?.cause?.details,
+        err?.message,
+    ].filter((v): v is string => typeof v === "string" && v.length > 0);
+
+    // Prefer the most specific non-generic message
+    const specific = parts.find((p) => !/^The contract function ".*" reverted\.$/.test(p));
+    return specific || parts[0] || String(err);
+}
+
 export async function purchaseItem(
     itemId: string,
     forceExpired = false,
@@ -107,10 +128,10 @@ export async function purchaseItem(
 
     const intentData = await initialRes.json();
 
-    // 2. If testing expiry, wait 3 seconds so the 2-second intent expires on-chain
+    // 2. If testing expiry, wait 6 seconds so the 5-second intent expires on-chain
     if (forceExpired) {
-        logStep("WAIT_EXPIRY", "Waiting 3 seconds for 2-second intent to expire...", "info");
-        await new Promise((resolve) => setTimeout(resolve, 3000));
+        logStep("WAIT_EXPIRY", "Waiting 6 seconds for the 5-second intent to expire...", "info");
+        await new Promise((resolve) => setTimeout(resolve, 6000));
     }
 
     const intentId = BigInt(intentData.intentId);
@@ -151,6 +172,23 @@ export async function purchaseItem(
         const errMsg = `[ABORT] Insufficient USDC in SpendingAccount (Have: ${formatUnits(accountUsdcBalance, 6)}, Need: ${formatUnits(amount, 6)}).`;
         logStep("ABORT", errMsg, "error");
         return { success: false, steps, intentId: intentId.toString(), error: errMsg };
+    }
+
+    // 3b. Policy check: dry-run the exact call. The contract's own checks decide, we just show the result.
+    logStep("POLICY_CHECK", "Simulating SpendingAccount.pay against the on-chain policy...", "info");
+    try {
+        await publicClient.simulateContract({
+            address: SPENDING_ACCOUNT_ADDRESS,
+            abi: spendingAccountAbi,
+            functionName: "pay",
+            args: [intentId],
+            account: agentAccount,
+        });
+        logStep("POLICY_CHECK", "Policy check passed (simulation succeeded).", "success");
+    } catch (err: any) {
+        const reason = formatErr(err);
+        logStep("POLICY_REJECTED", `Policy check failed, nothing was sent: ${reason}`, "error");
+        return { success: false, steps, intentId: intentId.toString(), error: reason };
     }
 
     // 4. Pay through SpendingAccount
@@ -198,7 +236,7 @@ export async function purchaseItem(
             data: finalData.data,
         };
     } catch (err: any) {
-        const reason = err.shortMessage || err.message;
+        const reason = formatErr(err);
         logStep("PAYMENT_REVERTED", `[FAILED] On-chain payment reverted: ${reason}`, "error");
         return {
             success: false,

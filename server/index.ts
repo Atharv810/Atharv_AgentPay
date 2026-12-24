@@ -5,6 +5,7 @@ import cors from "cors";
 import {
     createPublicClient,
     createWalletClient,
+    createTestClient,
     http,
     parseAbi,
     keccak256,
@@ -30,12 +31,18 @@ const MERCHANT_2_KEY = process.env.MERCHANT_2_PRIVATE_KEY as `0x${string}`;
 const OWNER_KEY = process.env.DEPLOYER_PRIVATE_KEY as `0x${string}`;
 const AGENT_KEY = process.env.AGENT_PRIVATE_KEY as `0x${string}`;
 const SPENDING_ACCOUNT_ADDRESS = process.env.SPENDING_ACCOUNT_ADDRESS as `0x${string}`;
+const USDC_ADDRESS = process.env.USDC_ADDRESS as `0x${string}`;
 
 const ownerAccount = privateKeyToAccount(OWNER_KEY);
 const agentAddress = privateKeyToAccount(AGENT_KEY).address;
 
 // Select chain automatically based on RPC
 const chain = RPC_URL.includes("127.0.0.1") || RPC_URL.includes("localhost") ? foundry : baseSepolia;
+
+// Local only: lets the reset button restore the whole chain state
+const testClient =
+    chain === foundry ? createTestClient({ chain: foundry, mode: "anvil", transport: http(RPC_URL) }) : null;
+let snapshotId: `0x${string}` | null = null;
 
 const ownerWallet = createWalletClient({
     account: ownerAccount,
@@ -80,8 +87,23 @@ const merchant2Wallet = createWalletClient({
 const checkoutAbi = parseAbi([
     "function createIntent(uint256 amount, uint256 expiry, bytes32 ref) external returns (uint256 intentId)",
     "function getIntent(uint256 intentId) external view returns ((address merchant, uint8 status, uint256 expiry, address payer, uint256 amount, bytes32 ref))",
+    "function nextIntentId() external view returns (uint256)",
     "event IntentCreated(uint256 indexed intentId, address indexed merchant, uint256 amount, uint256 expiry, bytes32 ref)",
 ]);
+
+// One fixed ref per item, so a paid intent can be tied to exactly the item it was issued for
+const refFor = (itemId: string) => keccak256(toHex(itemId));
+
+const saViewAbi = parseAbi([
+    "function perTxCap() view returns (uint256)",
+    "function dailyLimit() view returns (uint256)",
+    "function spentToday() view returns (uint256)",
+    "function remainingToday() view returns (uint256)",
+    "function paused() view returns (bool)",
+    "function agent() view returns (address)",
+    "function isAllowed(address merchant) view returns (bool)",
+]);
+const erc20ViewAbi = parseAbi(["function balanceOf(address owner) view returns (uint256)"]);
 
 // Track redeemed intents in memory so an intent cannot be used twice
 const redeemedIntents = new Set<string>();
@@ -151,10 +173,10 @@ app.get("/api/buy/:itemId", async (req: Request, res: Response) => {
         try {
             // Check if ?expired=true was passed in the URL
             const isExpiredDemo = req.query.expired === "true";
-            const lifetimeSeconds = isExpiredDemo ? 2 : 300; // 2s for demo, 5 mins normal
+            const lifetimeSeconds = isExpiredDemo ? 5 : 300; // 5s for demo (safe with --block-time 1), 5 mins normal
             const expiry = BigInt(Math.floor(Date.now() / 1000) + lifetimeSeconds);
 
-            const ref = keccak256(toHex(`${item.id}-${Date.now()}`));
+            const ref = refFor(item.id);
 
             const txHash = await item.merchantWallet.writeContract({
                 address: CHECKOUT_ADDRESS,
@@ -204,61 +226,56 @@ app.get("/api/buy/:itemId", async (req: Request, res: Response) => {
         }
     }
 
-    // 2. Payment proof provided -> Verify on-chain & check redemption status
-    // Reserve the intent ID synchronously before async reads to prevent double-redemption races.
-    if (redeemedIntents.has(intentIdHeader)) {
-        return res.status(403).json({ error: `Intent #${intentIdHeader} has already been redeemed.` });
+    // 2. Payment proof provided -> verify on-chain
+    let intentId: bigint;
+    try {
+        intentId = BigInt(intentIdHeader);
+    } catch {
+        return res.status(400).json({ error: "Invalid x-intent-id header" });
     }
-    redeemedIntents.add(intentIdHeader);
+    const key = intentId.toString(); // canonical: "5", "05" and "0x5" all become "5"
+
+    // Reserve synchronously (nothing async above this line) so two concurrent requests cannot both pass
+    if (redeemedIntents.has(key)) {
+        return res.status(403).json({ error: `Intent #${key} has already been redeemed.` });
+    }
+    redeemedIntents.add(key);
+
+    const reject = (code: number, error: string) => {
+        redeemedIntents.delete(key); // release the reservation: this intent was not redeemed
+        return res.status(code).json({ error });
+    };
 
     try {
-        let intentId: bigint;
-        try {
-            intentId = BigInt(intentIdHeader);
-        } catch {
-            redeemedIntents.delete(intentIdHeader);
-            return res.status(400).json({ error: "Invalid x-intent-id header" });
-        }
-
         const intent = await publicClient.readContract({
             address: CHECKOUT_ADDRESS,
             abi: checkoutAbi,
             functionName: "getIntent",
             args: [intentId],
         });
-
         const latestBlock = await publicClient.getBlock();
 
         // Status enum: 0 = None, 1 = Created, 2 = Paid, 3 = Cancelled
-        if (intent.status !== 2) {
-            redeemedIntents.delete(intentIdHeader);
-            return res.status(402).json({ error: `Intent #${intentIdHeader} is not paid (status: ${intent.status}).` });
-        }
-
-        if (latestBlock.timestamp >= intent.expiry) {
-            redeemedIntents.delete(intentIdHeader);
-            return res.status(402).json({ error: `Intent #${intentIdHeader} has expired.` });
-        }
-
+        if (intent.status !== 2) return reject(402, `Intent #${key} is not paid (status: ${intent.status}).`);
+        if (latestBlock.timestamp >= intent.expiry) return reject(402, `Intent #${key} has expired.`);
         if (intent.merchant.toLowerCase() !== item.merchantWallet.account.address.toLowerCase()) {
-            redeemedIntents.delete(intentIdHeader);
-            return res.status(403).json({ error: "Intent merchant does not match item merchant." });
+            return reject(403, "Intent merchant does not match item merchant.");
         }
+        if (intent.amount !== item.price) return reject(403, "Intent amount does not match this item's price.");
+        if (intent.ref !== refFor(item.id)) return reject(403, "Intent was not issued for this item.");
 
-        // Deliver content (intent was reserved above)
-        lastRedeemedIntentId = intentIdHeader; // for the double-redeem demo
-        console.log(`[200] Verified Intent #${intentIdHeader}. Serving '${item.name}'.`);
+        lastRedeemedIntentId = key; // for the double-redeem demo
+        console.log(`[200] Verified Intent #${key}. Serving '${item.name}'.`);
 
         return res.status(200).json({
             status: "paid_and_verified",
-            intentId: intentIdHeader,
+            intentId: key,
             item: item.name,
             data: item.content,
         });
     } catch (err: any) {
-        redeemedIntents.delete(intentIdHeader);
         console.error("Verification error:", err);
-        return res.status(500).json({ error: "On-chain verification failed", details: err.message });
+        return reject(500, `On-chain verification failed: ${err.message}`);
     }
 });
 
@@ -290,7 +307,7 @@ app.get("/api/agent/buy/stream", async (req: Request, res: Response) => {
         });
         send("done", result);
     } catch (err: any) {
-        send("error", { error: err?.message || String(err) });
+        send("fail", { error: err?.message || String(err) });
     } finally {
         res.end();
     }
@@ -366,22 +383,26 @@ app.post("/api/owner/allowlist", async (req: Request, res: Response) => {
     }
 });
 // Reset to clean starting policy + clear redeemed cache.
-// Note: this resets on-chain policy + server memory, but not spent-window/USDC balances/intent history.
-// For a fully clean local state, restart Anvil and redeploy.
+// On local Anvil (with snapshot), this restores full chain state (balances, spent window, intents).
+// On real chains, it only restores policy + server memory.
 app.post("/api/demo/reset", async (_req: Request, res: Response) => {
     try {
-        await runOwnerTx("unpause");
-        await runOwnerTx("setAgent", [agentAddress]);
-        await runOwnerTx("setPerTxCap", [10_000_000n]); // 10 USDC
-        await runOwnerTx("setDailyLimit", [25_000_000n]); // 25 USDC
-        await runOwnerTx("setAllowedMerchant", [merchant1Account.address, true]);
-        await runOwnerTx("setAllowedMerchant", [merchant2Account.address, false]);
+        if (testClient && snapshotId) {
+            // Local Anvil: restore the entire chain (balances, spent window, intents) in one call
+            await testClient.revert({ id: snapshotId });
+            snapshotId = await testClient.snapshot(); // a snapshot is consumed by revert, take a fresh one
+        } else {
+            // Base Sepolia: cannot rewind a real chain, so only restore the policy
+            await runOwnerTx("unpause");
+            await runOwnerTx("setAgent", [agentAddress]);
+            await runOwnerTx("setPerTxCap", [10_000_000n]);
+            await runOwnerTx("setDailyLimit", [25_000_000n]);
+            await runOwnerTx("setAllowedMerchant", [merchant1Account.address, true]);
+            await runOwnerTx("setAllowedMerchant", [merchant2Account.address, false]);
+        }
         redeemedIntents.clear();
         lastRedeemedIntentId = null;
-        res.json({
-            status: "reset_complete",
-            note: "Policy and server redemption cache reset. For a fully clean local demo (balances/spent window), restart Anvil and redeploy.",
-        });
+        res.json({ status: "reset_complete", mode: testClient ? "anvil_snapshot" : "policy_only" });
     } catch (err: any) {
         res.status(500).json({ error: "Reset failed", details: err.message });
     }
@@ -409,9 +430,121 @@ app.get("/api/history", async (_req: Request, res: Response) => {
         res.status(500).json({ error: "Failed to fetch event logs", details: err.message });
     }
 });
+
+// Everything the State Panel and Owner Panel need, in one call (amounts as strings: JSON has no bigint)
+app.get("/api/state", async (_req: Request, res: Response) => {
+    try {
+        const block = await publicClient.getBlock();
+        // On Anvil without block-time, the last block can be old; use the later of block time and wall clock
+        const wall = BigInt(Math.floor(Date.now() / 1000));
+        const now = block.timestamp > wall ? block.timestamp : wall;
+        const sa = SPENDING_ACCOUNT_ADDRESS;
+
+        const [perTxCap, dailyLimit, spentToday, remainingToday, paused, agent] = await Promise.all([
+            publicClient.readContract({ address: sa, abi: saViewAbi, functionName: "perTxCap" }),
+            publicClient.readContract({ address: sa, abi: saViewAbi, functionName: "dailyLimit" }),
+            publicClient.readContract({ address: sa, abi: saViewAbi, functionName: "spentToday" }),
+            publicClient.readContract({ address: sa, abi: saViewAbi, functionName: "remainingToday" }),
+            publicClient.readContract({ address: sa, abi: saViewAbi, functionName: "paused" }),
+            publicClient.readContract({ address: sa, abi: saViewAbi, functionName: "agent" }),
+        ]);
+
+        const merchants = [
+            { name: "Merchant 1", address: merchant1Account.address },
+            { name: "Merchant 2", address: merchant2Account.address },
+        ];
+        const allowed = await Promise.all(
+            merchants.map((m) =>
+                publicClient.readContract({ address: sa, abi: saViewAbi, functionName: "isAllowed", args: [m.address] })
+            )
+        );
+
+        const usdcOf = (who: `0x${string}`) =>
+            publicClient.readContract({ address: USDC_ADDRESS, abi: erc20ViewAbi, functionName: "balanceOf", args: [who] });
+        const [ownerUsdc, agentUsdc, m1Usdc, m2Usdc, checkoutUsdc, saUsdc, agentEth] = await Promise.all([
+            usdcOf(ownerAccount.address),
+            usdcOf(agentAddress),
+            usdcOf(merchant1Account.address),
+            usdcOf(merchant2Account.address),
+            usdcOf(CHECKOUT_ADDRESS),
+            usdcOf(sa),
+            publicClient.getBalance({ address: agentAddress }),
+        ]);
+
+        // Last 20 intents, newest first
+        const next = await publicClient.readContract({
+            address: CHECKOUT_ADDRESS,
+            abi: checkoutAbi,
+            functionName: "nextIntentId",
+        });
+        const first = next > 20n ? next - 20n : 1n;
+        const ids: bigint[] = [];
+        for (let i = first; i < next; i++) ids.push(i);
+        const raw = await Promise.all(
+            ids.map((id) =>
+                publicClient.readContract({
+                    address: CHECKOUT_ADDRESS,
+                    abi: checkoutAbi,
+                    functionName: "getIntent",
+                    args: [id],
+                })
+            )
+        );
+        const intents = raw
+            .map((it, idx) => {
+                const id = ids[idx];
+                let status: string;
+                if (it.status === 1) status = now >= it.expiry ? "expired" : "created";
+                else if (it.status === 2) status = redeemedIntents.has(id.toString()) ? "redeemed" : "paid";
+                else if (it.status === 3) status = "cancelled";
+                else status = "none";
+                return {
+                    id: id.toString(),
+                    merchant: it.merchant,
+                    amount: it.amount.toString(),
+                    expiry: it.expiry.toString(),
+                    payer: it.payer,
+                    status,
+                };
+            })
+            .reverse();
+
+        res.json({
+            chainTime: Number(now),
+            policy: {
+                perTxCap: perTxCap.toString(),
+                dailyLimit: dailyLimit.toString(),
+                spentToday: spentToday.toString(),
+                remainingToday: remainingToday.toString(),
+                paused,
+                agent,
+            },
+            merchants: merchants.map((m, i) => ({ ...m, allowlisted: allowed[i] })),
+            balances: {
+                owner: ownerUsdc.toString(),
+                agent: agentUsdc.toString(),
+                merchant1: m1Usdc.toString(),
+                merchant2: m2Usdc.toString(),
+                checkout: checkoutUsdc.toString(),
+                spendingAccount: saUsdc.toString(),
+                agentEth: agentEth.toString(),
+            },
+            intents,
+        });
+    } catch (err: any) {
+        console.error("State error:", err);
+        res.status(500).json({ error: "Failed to read chain state", details: err.message });
+    }
+});
+
 const PORT = 3001;
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
     console.log(`Merchant Server running on http://localhost:${PORT}`);
     console.log(`Merchant 1 (Allowlisted): ${merchant1Account.address}`);
     console.log(`Merchant 2 (Blocked):     ${merchant2Account.address}`);
+    if (testClient) {
+        // Start this server AFTER deployment and setup: the snapshot is the "clean starting state"
+        snapshotId = await testClient.snapshot();
+        console.log(`Anvil snapshot taken (${snapshotId}); the Reset button restores it.`);
+    }
 });
