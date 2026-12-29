@@ -38,14 +38,7 @@ contract Deploy is Script {
         console.log("Deployed Checkout at:", address(checkout));
 
         // 3. Deploy SpendingAccount (Per-tx cap: 10 USDC, Daily limit: 25 USDC)
-        SpendingAccount spendingAccount = new SpendingAccount(
-            usdcAddress,
-            checkout,
-            owner,
-            agent,
-            10e6,
-            25e6
-        );
+        SpendingAccount spendingAccount = new SpendingAccount(usdcAddress, checkout, owner, agent, 10e6, 25e6);
         console.log("Deployed SpendingAccount at:", address(spendingAccount));
 
         // 4. Allowlist Merchant 1 (Merchant 2 remains un-allowlisted for failure demo)
