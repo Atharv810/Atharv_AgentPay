@@ -10,6 +10,13 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry, baseSepolia } from "viem/chains";
+import {
+    DEFAULT_MAX_GAS_LIMIT,
+    payWithSimulation,
+    compareReceipt,
+    decodeViemError,
+    type SimulationResult,
+} from "./simulation";
 
 dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
@@ -18,6 +25,12 @@ const SERVER_URL = process.env.SERVER_URL || "http://localhost:3001";
 const USDC_ADDRESS = process.env.USDC_ADDRESS as `0x${string}`;
 const SPENDING_ACCOUNT_ADDRESS = process.env.SPENDING_ACCOUNT_ADDRESS as `0x${string}`;
 const AGENT_KEY = process.env.AGENT_PRIVATE_KEY as `0x${string}`;
+const CHECKOUT_ADDRESS = process.env.CHECKOUT_ADDRESS as `0x${string}`;
+
+// Configurable gas ceiling for the Option B pre-send simulation (default 500k).
+const MAX_GAS_LIMIT = process.env.AGENT_MAX_GAS_LIMIT
+    ? BigInt(process.env.AGENT_MAX_GAS_LIMIT)
+    : DEFAULT_MAX_GAS_LIMIT;
 
 const chain = RPC_URL.includes("127.0.0.1") || RPC_URL.includes("localhost") ? foundry : baseSepolia;
 
@@ -50,6 +63,10 @@ const erc20Abi = parseAbi([
     "function balanceOf(address owner) external view returns (uint256)",
 ]);
 
+const checkoutViewAbi = parseAbi([
+    "function getIntent(uint256 intentId) external view returns ((address merchant, uint8 status, uint256 expiry, address payer, uint256 amount, bytes32 ref))",
+]);
+
 // Structured step format returned to server/index.ts so React can display the Live Activity Feed
 export interface ActivityStep {
     step: string;
@@ -65,27 +82,11 @@ export interface PurchaseResult {
     intentId?: string;
     data?: unknown;
     error?: string;
+    simulation?: SimulationResult;
 }
 
 function formatErr(err: any): string {
-    // viem often nests the decoded custom error in cause.data
-    const data = err?.cause?.data ?? err?.data;
-    if (data?.errorName) {
-        const args = Array.isArray(data.args) ? data.args.map((a: unknown) => String(a)).join(", ") : "";
-        return args ? `${data.errorName}(${args})` : data.errorName;
-    }
-
-    const parts = [
-        err?.shortMessage,
-        err?.cause?.shortMessage,
-        err?.details,
-        err?.cause?.details,
-        err?.message,
-    ].filter((v): v is string => typeof v === "string" && v.length > 0);
-
-    // Prefer the most specific non-generic message
-    const specific = parts.find((p) => !/^The contract function ".*" reverted\.$/.test(p));
-    return specific || parts[0] || String(err);
+    return decodeViemError(err).message;
 }
 
 export async function purchaseItem(
@@ -174,38 +175,77 @@ export async function purchaseItem(
         return { success: false, steps, intentId: intentId.toString(), error: errMsg };
     }
 
-    // 3b. Policy check: dry-run the exact call. The contract's own checks decide, we just show the result.
-    logStep("POLICY_CHECK", "Simulating SpendingAccount.pay against the on-chain policy...", "info");
-    try {
-        await publicClient.simulateContract({
-            address: SPENDING_ACCOUNT_ADDRESS,
-            abi: spendingAccountAbi,
-            functionName: "pay",
-            args: [intentId],
-            account: agentAccount,
-        });
-        logStep("POLICY_CHECK", "Policy check passed (simulation succeeded).", "success");
-    } catch (err: any) {
-        const reason = formatErr(err);
-        logStep("POLICY_REJECTED", `Policy check failed, nothing was sent: ${reason}`, "error");
-        return { success: false, steps, intentId: intentId.toString(), error: reason };
-    }
+    // 3b. Option B — simulate before paying:
+    //     eth_call simulation + gas estimation + gas-limit/USDC/ETH checks.
+    //     Failure reverts are decoded into readable messages and nothing is sent.
+    logStep(
+        "SIMULATION",
+        `Simulating SpendingAccount.pay(${intentId}) with eth_call + gas estimation (gas limit ${MAX_GAS_LIMIT})...`,
+        "info"
+    );
 
-    // 4. Pay through SpendingAccount
-    logStep("PAYMENT_TX", `Sending SpendingAccount.pay(${intentId}) transaction...`, "info");
     try {
-        const payTxHash = await agentWallet.writeContract({
-            address: SPENDING_ACCOUNT_ADDRESS,
+        const { simulation, sent, txHash } = await payWithSimulation({
+            publicClient,
+            spendingAccount: SPENDING_ACCOUNT_ADDRESS,
             abi: spendingAccountAbi,
-            functionName: "pay",
-            args: [intentId],
+            account: agentAccount,
+            intentId,
+            usdcAddress: USDC_ADDRESS,
+            amount,
+            maxGasLimit: MAX_GAS_LIMIT,
+            send: () =>
+                agentWallet.writeContract({
+                    address: SPENDING_ACCOUNT_ADDRESS,
+                    abi: spendingAccountAbi,
+                    functionName: "pay",
+                    args: [intentId],
+                }),
         });
+
+        if (!simulation.ok || !sent || !txHash) {
+            const reason = simulation.errorMessage ?? "Simulation failed";
+            logStep(
+                "SIMULATION_REJECTED",
+                `Simulation aborted before sending: ${reason}`,
+                "error"
+            );
+            return {
+                success: false,
+                steps,
+                intentId: intentId.toString(),
+                error: reason,
+                simulation,
+            };
+        }
+
+        logStep(
+            "SIMULATION",
+            `Simulation succeeded — estimated gas ${simulation.gasEstimate} (limit ${MAX_GAS_LIMIT}), ` +
+                `max gas cost ${formatEther(simulation.gasCostWei ?? 0n)} ETH, ` +
+                `SpendingAccount USDC ${formatUnits(simulation.usdcBalance ?? 0n, 6)}`,
+            "success"
+        );
+
+        const payTxHash = txHash;
+        logStep(
+            "PAYMENT_TX",
+            `Sending SpendingAccount.pay(${intentId}) transaction: ${payTxHash}`,
+            "info",
+            payTxHash
+        );
 
         const receipt = await publicClient.waitForTransactionReceipt({ hash: payTxHash });
         if (receipt.status !== "success") {
-            const errMsg = `Payment transaction reverted on-chain (status: ${receipt.status}).`;
+            const errMsg = `Payment transaction reverted on-chain (status: ${receipt.status}), despite a successful simulation.`;
             logStep("PAYMENT_REVERTED", errMsg, "error", payTxHash);
-            return { success: false, steps, intentId: intentId.toString(), error: errMsg };
+            return {
+                success: false,
+                steps,
+                intentId: intentId.toString(),
+                error: errMsg,
+                simulation,
+            };
         }
 
         logStep(
@@ -214,6 +254,46 @@ export async function purchaseItem(
             "success",
             payTxHash
         );
+
+        // Compare the simulated result with the actual receipt + on-chain effect.
+        let actualStatus: bigint | undefined;
+        try {
+            const it = await publicClient.readContract({
+                address: CHECKOUT_ADDRESS,
+                abi: checkoutViewAbi,
+                functionName: "getIntent",
+                args: [intentId],
+            });
+            actualStatus = BigInt((it as { status: number }).status);
+        } catch {
+            // Non-fatal: comparison still checks receipt status and gas.
+        }
+
+        const comparison = compareReceipt(simulation, receipt, actualStatus);
+        if (comparison.match) {
+            logStep(
+                "RECEIPT_MATCH",
+                `Simulation matched actual receipt — gasUsed ${receipt.gasUsed} <= estimate ${simulation.gasEstimate}, intent Paid`,
+                "success",
+                payTxHash
+            );
+        } else {
+            logStep(
+                "RECEIPT_MISMATCH",
+                `Simulation/receipt mismatch: ${comparison.mismatches.join("; ")}`,
+                "error",
+                payTxHash
+            );
+            if (actualStatus !== undefined && actualStatus !== 2n) {
+                return {
+                    success: false,
+                    steps,
+                    intentId: intentId.toString(),
+                    error: `Receipt mismatch: ${comparison.mismatches.join("; ")}`,
+                    simulation,
+                };
+            }
+        }
 
         // 5. Retry request with proof of payment
         logStep("VERIFY_REQUEST", `Retrying request with header x-intent-id: ${intentId}...`, "info");
@@ -225,7 +305,13 @@ export async function purchaseItem(
         if (finalRes.status !== 200) {
             const errMsg = finalData.error || `Server rejected verification (${finalRes.status})`;
             logStep("VERIFY_FAILED", errMsg, "error");
-            return { success: false, steps, intentId: intentId.toString(), error: errMsg };
+            return {
+                success: false,
+                steps,
+                intentId: intentId.toString(),
+                error: errMsg,
+                simulation,
+            };
         }
 
         logStep("CONTENT_DELIVERED", `Server Response (${finalRes.status}): Delivered '${finalData.item}'`, "success");
@@ -234,10 +320,11 @@ export async function purchaseItem(
             steps,
             intentId: intentId.toString(),
             data: finalData.data,
+            simulation,
         };
     } catch (err: any) {
         const reason = formatErr(err);
-        logStep("PAYMENT_REVERTED", `[FAILED] On-chain payment reverted: ${reason}`, "error");
+        logStep("PAYMENT_REVERTED", `[FAILED] Payment failed: ${reason}`, "error");
         return {
             success: false,
             steps,
@@ -252,5 +339,10 @@ declare const require: any;
 if (typeof require !== "undefined" && require.main === module) {
     const targetItem = process.argv[2] || "snippet";
     const forceExpired = process.argv[3] === "expired";
-    purchaseItem(targetItem, forceExpired);
+    purchaseItem(targetItem, forceExpired).then((result) => {
+        if (!result.success) {
+            console.error(`Agent purchase failed: ${result.error}`);
+            process.exitCode = 1;
+        }
+    });
 }
