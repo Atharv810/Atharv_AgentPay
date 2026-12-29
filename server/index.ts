@@ -133,6 +133,13 @@ const CATALOG: Record<string, CatalogItem> = {
         merchantWallet: merchant1Wallet,
         content: { title: "Q4 L2 Liquidity Analysis", summary: "Base TVL up 42%..." },
     },
+    bundle: {
+        id: "bundle",
+        name: "Compute Credits Bundle",
+        price: 10_000_000n, // 10.00 USDC (exactly at perTxCap; 3 buys exceed 25 USDC daily limit)
+        merchantWallet: merchant1Wallet,
+        content: { credits: 1000, unit: "GPU-seconds", expiresInDays: 30 },
+    },
     premium: {
         id: "premium",
         name: "Unverified Oracle Feed",
@@ -279,11 +286,15 @@ app.get("/api/buy/:itemId", async (req: Request, res: Response) => {
     }
 });
 
+// JSON has no bigint; simulation results carry bigint fields, so convert them to strings.
+const jsonSafe = <T,>(value: T): unknown =>
+    JSON.parse(JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? v.toString() : v)));
+
 // UI-triggered Agent Purchase endpoint (returns structured steps + tx hashes for Live Activity Feed)
 app.post("/api/agent/buy", async (req: Request, res: Response) => {
     const { itemId, forceExpired } = req.body;
     const result = await purchaseItem(itemId || "snippet", Boolean(forceExpired));
-    res.json(result);
+    res.json(jsonSafe(result));
 });
 
 // Live (SSE) version: streams each step as it happens for the Live Activity Feed.
@@ -305,7 +316,7 @@ app.get("/api/agent/buy/stream", async (req: Request, res: Response) => {
         const result = await purchaseItem(itemId, forceExpired, (step) => {
             send("step", step);
         });
-        send("done", result);
+        send("done", jsonSafe(result));
     } catch (err: any) {
         send("fail", { error: err?.message || String(err) });
     } finally {

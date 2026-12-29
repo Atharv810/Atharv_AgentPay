@@ -49,6 +49,11 @@ export default function App() {
                 await feed.start("snippet");
             } else if (kind === "cap") {
                 await feed.start("report");
+            } else if (kind === "daily") {
+                // Two 10 USDC purchases use 20/25 of the daily limit; the third must be rejected.
+                for (let i = 0; i < 3; i++) {
+                    await feed.start("bundle");
+                }
             } else if (kind === "allowlist") {
                 await feed.start("premium");
             } else if (kind === "expired") {
